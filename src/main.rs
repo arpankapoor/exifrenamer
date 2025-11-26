@@ -1,6 +1,7 @@
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use exif::{DateTime, In, Tag, Value};
-use glob::{glob_with, MatchOptions};
+use glob::{MatchOptions, glob_with};
+use mediameta::extract_file_creation_date;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Permissions};
@@ -12,15 +13,30 @@ use std::time::SystemTime;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
-struct ImageFile {
+struct MediaFile {
     path: PathBuf,
     datetime: OffsetDateTime,
 }
 
-impl TryFrom<PathBuf> for ImageFile {
+impl TryFrom<PathBuf> for MediaFile {
     type Error = anyhow::Error;
 
     fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
+        let ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if ext == "mp4" || ext == "mov" {
+            let systime = extract_file_creation_date(&path).with_context(|| {
+                format!("failed to extract creation time in {}", path.display())
+            })?;
+            return Ok(Self {
+                path,
+                datetime: systime.into(),
+            });
+        }
+
         let mut bufreader = BufReader::new(File::open(path.as_path())?);
         let exifreader = exif::Reader::new();
         let exif = exifreader
@@ -37,18 +53,18 @@ impl TryFrom<PathBuf> for ImageFile {
                 None => bail!("missing date field in {}", path.display()),
             };
 
-        if let Some(field) = exif.get_field(Tag::OffsetTimeOriginal, In::PRIMARY) {
-            if let Value::Ascii(s) = &field.value {
-                // ignore any errors
-                let _ = exif_datetime.parse_offset(s.first().unwrap());
-            }
+        if let Some(field) = exif.get_field(Tag::OffsetTimeOriginal, In::PRIMARY)
+            && let Value::Ascii(s) = &field.value
+        {
+            // ignore any errors
+            let _ = exif_datetime.parse_offset(s.first().unwrap());
         }
 
-        if let Some(field) = exif.get_field(Tag::SubSecTimeOriginal, In::PRIMARY) {
-            if let Value::Ascii(s) = &field.value {
-                // ignore any errors
-                let _ = exif_datetime.parse_subsec(s.first().unwrap());
-            }
+        if let Some(field) = exif.get_field(Tag::SubSecTimeOriginal, In::PRIMARY)
+            && let Value::Ascii(s) = &field.value
+        {
+            // ignore any errors
+            let _ = exif_datetime.parse_subsec(s.first().unwrap());
         }
 
         let date = Date::from_calendar_date(
@@ -66,7 +82,9 @@ impl TryFrom<PathBuf> for ImageFile {
 
         // try to extract from image or locally or else assume UTC
         let offset = match exif_datetime.offset {
-            Some(offset_minutes) => UtcOffset::from_whole_seconds(60i32 * offset_minutes as i32)?,
+            Some(offset_minutes) => {
+                UtcOffset::from_whole_seconds(60i32 * i32::from(offset_minutes))?
+            }
             None => UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
         };
 
@@ -76,27 +94,27 @@ impl TryFrom<PathBuf> for ImageFile {
     }
 }
 
-impl Ord for ImageFile {
+impl Ord for MediaFile {
     fn cmp(&self, other: &Self) -> Ordering {
         self.datetime.cmp(&other.datetime)
     }
 }
 
-impl PartialOrd for ImageFile {
+impl PartialOrd for MediaFile {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for ImageFile {
+impl PartialEq for MediaFile {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for ImageFile {}
+impl Eq for MediaFile {}
 
-impl Hash for ImageFile {
+impl Hash for MediaFile {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.path.hash(state);
         self.datetime.hash(state);
@@ -113,40 +131,42 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    let image_paths = glob_with(&format!("{}/**/*.jpg", base_dir), options)?
-        .chain(glob_with(&format!("{}/**/*.png", base_dir), options)?)
-        .chain(glob_with(&format!("{}/**/*.heic", base_dir), options)?)
+    let media_paths = glob_with(&format!("{base_dir}/**/*.jpg"), options)?
+        .chain(glob_with(&format!("{base_dir}/**/*.png"), options)?)
+        .chain(glob_with(&format!("{base_dir}/**/*.heic"), options)?)
+        .chain(glob_with(&format!("{base_dir}/**/*.mp4"), options)?)
+        .chain(glob_with(&format!("{base_dir}/**/*.mov"), options)?)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut image_files = image_paths
+    let mut media_files = media_paths
         .into_iter()
-        .map(|p| p.try_into())
-        .collect::<Result<Vec<ImageFile>, _>>()?;
+        .map(TryInto::try_into)
+        .collect::<Result<Vec<MediaFile>, _>>()?;
 
-    image_files.sort();
+    media_files.sort();
 
-    let years: HashSet<_> = image_files.iter().map(|imf| imf.datetime.year()).collect();
+    let years: HashSet<_> = media_files.iter().map(|imf| imf.datetime.year()).collect();
 
     let tmp_dir = tempfile::Builder::new()
         .prefix("organized")
         .tempdir_in(base_dir)?
-        .into_path();
+        .keep();
 
     for year in years {
         std::fs::create_dir(tmp_dir.join(year.to_string()))?;
     }
 
-    let new_names_map = image_files
+    let new_names_map = media_files
         .into_iter()
         .scan(
             (1u32, None::<OffsetDateTime>),
             |(prev_idx, prev_dt_option), imf| {
                 let curr_dt = &imf.datetime;
                 let mut curr_idx = 1;
-                if let Some(prev_dt) = prev_dt_option {
-                    if curr_dt.date() == prev_dt.date() {
-                        curr_idx = *prev_idx + 1;
-                    }
+                if let Some(prev_dt) = prev_dt_option
+                    && curr_dt.date() == prev_dt.date()
+                {
+                    curr_idx = *prev_idx + 1;
                 }
 
                 *prev_idx = curr_idx;
@@ -160,7 +180,12 @@ fn main() -> anyhow::Result<()> {
                             .format(format_description!("[year]-[month]-[day]"))
                             .unwrap(),
                         curr_idx,
-                        imf.path.extension().unwrap().to_str().unwrap().to_ascii_lowercase()
+                        imf.path
+                            .extension()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_ascii_lowercase()
                     ));
 
                 Some((imf, new_path))
