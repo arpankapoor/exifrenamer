@@ -191,7 +191,7 @@ fn main() -> anyhow::Result<()> {
     for (imf, new_path) in new_names_map {
         println!("{} -> {}", imf.path.display(), new_path.display());
         std::fs::set_permissions(&imf.path, Permissions::from_mode(0o644))?;
-        filetime::set_file_mtime(&imf.path, SystemTime::from(imf.datetime.timestamp()).into())?;
+        File::open(&imf.path)?.set_modified(SystemTime::from(imf.datetime.timestamp()))?;
         std::fs::rename(imf.path, &new_path).context("failed to do above rename")?;
     }
 
