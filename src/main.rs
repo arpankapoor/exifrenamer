@@ -1,6 +1,11 @@
 use anyhow::{Context, bail};
-use exif::{DateTime, In, Tag, Value};
+use exif::{DateTime as ExifDateTime, In, Tag, Value};
 use glob::{MatchOptions, glob_with};
+use jiff::{
+    Timestamp, Zoned,
+    civil::DateTime,
+    tz::{Offset, TimeZone},
+};
 use mediameta::extract_file_creation_date;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -10,12 +15,10 @@ use std::io::BufReader;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::SystemTime;
-use time::macros::format_description;
-use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
 struct MediaFile {
     path: PathBuf,
-    datetime: OffsetDateTime,
+    datetime: Zoned,
 }
 
 impl TryFrom<PathBuf> for MediaFile {
@@ -33,7 +36,7 @@ impl TryFrom<PathBuf> for MediaFile {
             })?;
             return Ok(Self {
                 path,
-                datetime: systime.into(),
+                datetime: Zoned::new(Timestamp::try_from(systime)?, TimeZone::UTC),
             });
         }
 
@@ -45,7 +48,7 @@ impl TryFrom<PathBuf> for MediaFile {
         let mut exif_datetime =
             match exif.get_field(Tag::DateTimeOriginal, In::PRIMARY) {
                 Some(field) => match &field.value {
-                    Value::Ascii(s) => DateTime::from_ascii(s.first().with_context(|| {
+                    Value::Ascii(s) => ExifDateTime::from_ascii(s.first().with_context(|| {
                         format!("date field value missing in {}", path.display())
                     })?)?,
                     _ => bail!("invalid date field in {}", path.display()),
@@ -67,28 +70,25 @@ impl TryFrom<PathBuf> for MediaFile {
             let _ = exif_datetime.parse_subsec(s.first().unwrap());
         }
 
-        let date = Date::from_calendar_date(
-            exif_datetime.year.into(),
+        let datetime = DateTime::new(
+            exif_datetime.year.try_into()?,
             exif_datetime.month.try_into()?,
-            exif_datetime.day,
-        )?;
-
-        let time = Time::from_hms_nano(
-            exif_datetime.hour,
-            exif_datetime.minute,
-            exif_datetime.second,
-            exif_datetime.nanosecond.unwrap_or_default(),
+            exif_datetime.day.try_into()?,
+            exif_datetime.hour.try_into()?,
+            exif_datetime.minute.try_into()?,
+            exif_datetime.second.try_into()?,
+            exif_datetime.nanosecond.unwrap_or_default().try_into()?,
         )?;
 
         // try to extract from image or locally or else assume UTC
-        let offset = match exif_datetime.offset {
+        let time_zone = match exif_datetime.offset {
             Some(offset_minutes) => {
-                UtcOffset::from_whole_seconds(60i32 * i32::from(offset_minutes))?
+                TimeZone::fixed(Offset::from_seconds(60i32 * i32::from(offset_minutes))?)
             }
-            None => UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC),
+            None => TimeZone::system(),
         };
 
-        let datetime = PrimitiveDateTime::new(date, time).assume_offset(offset);
+        let datetime = datetime.to_zoned(time_zone)?;
 
         Ok(Self { path, datetime })
     }
@@ -158,45 +158,40 @@ fn main() -> anyhow::Result<()> {
 
     let new_names_map = media_files
         .into_iter()
-        .scan(
-            (1u32, None::<OffsetDateTime>),
-            |(prev_idx, prev_dt_option), imf| {
-                let curr_dt = &imf.datetime;
-                let mut curr_idx = 1;
-                if let Some(prev_dt) = prev_dt_option
-                    && curr_dt.date() == prev_dt.date()
-                {
-                    curr_idx = *prev_idx + 1;
-                }
+        .scan((1u32, None::<Zoned>), |(prev_idx, prev_dt_option), imf| {
+            let curr_dt = &imf.datetime;
+            let mut curr_idx = 1;
+            if let Some(prev_dt) = prev_dt_option
+                && curr_dt.date() == prev_dt.date()
+            {
+                curr_idx = *prev_idx + 1;
+            }
 
-                *prev_idx = curr_idx;
-                *prev_dt_option = Some(*curr_dt);
+            *prev_idx = curr_idx;
+            *prev_dt_option = Some(curr_dt.clone());
 
-                let new_path = tmp_dir
-                    .join(curr_dt.format(format_description!("[year]")).unwrap())
-                    .join(format!(
-                        "{}_{:05}.{}",
-                        curr_dt
-                            .format(format_description!("[year]-[month]-[day]"))
-                            .unwrap(),
-                        curr_idx,
-                        imf.path
-                            .extension()
-                            .unwrap()
-                            .to_str()
-                            .unwrap()
-                            .to_ascii_lowercase()
-                    ));
+            let new_path = tmp_dir.join(curr_dt.year().to_string()).join(format!(
+                "{:04}-{:02}-{:02}_{:05}.{}",
+                curr_dt.year(),
+                curr_dt.month(),
+                curr_dt.day(),
+                curr_idx,
+                imf.path
+                    .extension()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+            ));
 
-                Some((imf, new_path))
-            },
-        )
+            Some((imf, new_path))
+        })
         .collect::<HashMap<_, _>>();
 
     for (imf, new_path) in new_names_map {
         println!("{} -> {}", imf.path.display(), new_path.display());
         std::fs::set_permissions(&imf.path, Permissions::from_mode(0o644))?;
-        filetime::set_file_mtime(&imf.path, SystemTime::from(imf.datetime).into())?;
+        filetime::set_file_mtime(&imf.path, SystemTime::from(imf.datetime.timestamp()).into())?;
         std::fs::rename(imf.path, &new_path).context("failed to do above rename")?;
     }
 

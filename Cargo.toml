@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = { version = "1.0.100", default-features = false }
-filetime = "0.2.26"
-glob = "0.3.3"
+anyhow = { version = "1.0.104", default-features = false }
+filetime = "0.2.29"
+glob = "0.3.4"
 kamadak-exif = "0.6.1"
 mediameta = { version = "0.2.2", features = ["mediainfo"] }
-tempfile = { version = "3.23.0", default-features = false }
-time = { version = "0.3.44", features = ["formatting", "local-offset", "macros"] }
+tempfile = { version = "3.27.0", default-features = false }
+jiff = "0.2.38"
 
 [profile.release]
 lto = true
